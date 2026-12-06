@@ -1,5 +1,6 @@
-"""Tests that do not need the model weights."""
+"""Sampling and detokenization units."""
 
+import pytest
 import torch
 
 from engine.sampling import SamplingParams, sample
@@ -32,9 +33,22 @@ def test_mixed_greedy_and_sampled_rows():
     assert toks.tolist() == logits.argmax(-1).tolist()
 
 
+@pytest.mark.weights   # real tokenizer download
 def test_incremental_detokenizer_matches_full_decode(tokenizer):
     text = "Héllo wörld — naïve café, 日本語のテキスト, emoji 🚀🎉 and\n\tcode: x = [1, 2]"
     ids = tokenizer.encode(text)
     d = IncrementalDetokenizer(tokenizer)
     out = "".join(d.push(t) for t in ids) + d.flush()
     assert out == tokenizer.decode(ids, skip_special_tokens=True)
+
+
+def test_incremental_detokenizer_holds_partial_utf8():
+    from tests.tiny import ByteTokenizer
+
+    tok = ByteTokenizer()
+    text = "naïve 日本 🚀 done"
+    ids = tok.encode(text)
+    d = IncrementalDetokenizer(tok)
+    deltas = [d.push(t) for t in ids]
+    assert "".join(deltas) + d.flush() == text
+    assert not any("\ufffd" in x for x in deltas), "emitted a partial character"

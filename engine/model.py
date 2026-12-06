@@ -6,15 +6,20 @@
   prefill : input_ids [1, T], cache + slot. Writes K/V for positions 0..T-1.
   decode  : input_ids [B, 1], cache + slots. Appends one position per sequence.
 
-It returns logits for the final position of every row, [B, vocab].
+It returns logits for the final position of every row, [B, vocab], or for
+`logits_at[b]` in row b when rows are padded (batched prefill chunks).
+
+A chunk may start at any position: K/V for earlier positions are already in the
+slot, and the cache mask (key j visible to query i iff j <= positions[b, i]) is
+causal within the chunk and over the history. Padding positions past a row's
+real tokens write junk K/V beyond its length, which the next chunk or decode
+overwrites before anything reads it.
 
 Module names match the HF checkpoint (minus the `model.` prefix) so the state
 dict loads without a rename table.
 """
 
 from __future__ import annotations
-
-import math
 
 import torch
 import torch.nn as nn
@@ -40,6 +45,9 @@ class RMSNorm(nn.Module):
 
 class RotaryEmbedding(nn.Module):
     """cos/sin tables indexed by absolute position. Built once in fp32."""
+
+    cos: torch.Tensor
+    sin: torch.Tensor
 
     def __init__(self, cfg: ModelConfig, device: torch.device):
         super().__init__()
@@ -101,6 +109,7 @@ class Attention(nn.Module):
             # Naive path: attend over exactly the tokens in this call.
             keys, values, mask, causal = k, v, None, T > 1
         else:
+            assert slots is not None, "a cached forward needs slots"
             cache.write(self.layer_idx, slots, positions, k, v)
             keys, values, mask = cache.read(self.layer_idx, slots, positions, kv_len)
             causal = False
@@ -162,12 +171,34 @@ class Qwen3(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
         model_dir: str | None = None,
-    ) -> "Qwen3":
+    ) -> Qwen3:
         from .weights import load_state_dict, remap_hf_keys, resolve_model_dir
 
         sd = remap_hf_keys(load_state_dict(resolve_model_dir(cfg, model_dir), device, dtype), cfg)
         model = cls(cfg, device, dtype)
         model.load_state_dict(sd, strict=True, assign=True)
+        if cfg.tie_word_embeddings:
+            model.lm_head.weight = model.embed_tokens.weight
+        return model.eval()
+
+    @classmethod
+    def random_init(cls, cfg: ModelConfig, device: torch.device, dtype: torch.dtype, seed: int = 0) -> Qwen3:
+        """Random weights, no checkpoint. Matrices ~ N(0, 1/fan_in), norms at 1.
+
+        For tests and benchmarks that only need the shapes: every exact gate
+        (cache == naive, batched == single) holds whatever the weights are.
+        """
+        model = cls(cfg, device, dtype)
+        model.to_empty(device=device)
+        g = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name.endswith("norm.weight"):
+                    p.fill_(1.0)
+                else:
+                    p.copy_(torch.randn(p.shape, generator=g) * p.shape[-1] ** -0.5)
+        model.to(dtype)
+        model.rotary = RotaryEmbedding(cfg, device)   # to_empty wiped its tables
         if cfg.tie_word_embeddings:
             model.lm_head.weight = model.embed_tokens.weight
         return model.eval()
@@ -179,15 +210,23 @@ class Qwen3(nn.Module):
         positions: torch.Tensor,           # [B, T]
         cache: KVPool | None = None,
         slots: torch.Tensor | slice | None = None,
+        logits_at: torch.Tensor | None = None,  # [B] index into T; default T - 1
+        kv_len: int | None = None,              # max(positions) + 1; pass it to skip a device sync
     ) -> torch.Tensor:
-        """Logits for the last position of each row: [B, vocab]."""
-        kv_len = int(positions.max().item()) + 1 if cache is not None else 0
+        """Logits for one position of each row: [B, vocab]."""
+        if cache is None:
+            kv_len = 0
+        elif kv_len is None:
+            kv_len = int(positions.max().item()) + 1
         x = self.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, x.dtype)
         for layer in self.layers:
             x = layer(x, cos, sin, positions, cache, slots, kv_len)
-        x = self.norm(x[:, -1:])
-        return self.lm_head(x)[:, 0]
+        if logits_at is None:
+            x = x[:, -1:]
+        else:
+            x = x[torch.arange(x.shape[0], device=x.device), logits_at][:, None]
+        return self.lm_head(self.norm(x))[:, 0]
 
     def param_bytes(self) -> int:
         seen = set()

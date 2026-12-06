@@ -19,11 +19,34 @@ dependencies = [
 dev = [
     "pytest>=8",
     "httpx>=0.27",
+    "ruff>=0.6",
+    "mypy>=1.11",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-x -q"
+markers = [
+    "weights: needs the real Qwen3-0.6B checkpoint (download); `-m 'not weights'` is the fast tier",
+]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["bench/experiments"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E731", "B008", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+# The harness is written compactly on purpose; its closures run in the iteration that makes them.
+"bench/*" = ["E501", "E702", "B023"]
+
+[tool.mypy]
+files = ["engine"]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = true
 
 [tool.setuptools]
 packages = ["engine", "bench", "figures"]

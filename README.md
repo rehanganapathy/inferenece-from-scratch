@@ -3,6 +3,13 @@
 Phase 1: host Qwen3-0.6B from scratch, add a KV cache, then continuous batching,
 behind a FastAPI server that streams tokens over SSE. See `phase-1-plan.md`.
 
+Phase 2, in progress: make the server safe to leave running (track A), then
+spend the KV budget better (track B). Done so far: A1 to A5 and A9 (below), and
+B1, chunked and batched prefill: a step spends at most `PREFILL_BUDGET` prompt
+tokens across all admissions in one forward, so a burst of long prompts no
+longer stalls running streams. `make burst` measures it and
+`make figures-phase2` draws figure 4.
+
 ```
 engine/
   config.py     frozen model hyperparameters (the numbers the math refers to)
@@ -25,7 +32,9 @@ tests/          HF parity, cache == naive, batched == single-request oracle, ser
 
 ```
 make install            # uv sync
-make test               # downloads Qwen/Qwen3-0.6B on first run; ~2 min on CPU
+make test-fast          # no download: tiny random-init model, CPU, a few seconds
+make test               # everything; downloads Qwen/Qwen3-0.6B on first run
+make lint               # ruff + mypy
 ```
 
 Env: `DEVICE` (cuda / mps / cpu, auto), `DTYPE` (bf16 / fp16 / fp32; bf16 on CUDA,
@@ -42,6 +51,25 @@ curl localhost:8000/stats
 
 `MAX_BATCH` (default 32) and `MAX_LEN` (default 2048) size the KV pool:
 `2 * layers * kv_heads * head_dim * bytes` per token per slot, about 112 KB in bf16.
+`make serve` binds 127.0.0.1; `make serve HOST=0.0.0.0` to expose it.
+
+Every setting is read once, in `engine.server.Settings.from_env`:
+
+| Env | Default | |
+|---|---|---|
+| `PREFILL_BUDGET` | 512 | prompt tokens per step, chunked across admissions in one forward (0 = whole prompts) |
+| `MAX_QUEUE` | 256 | waiting requests before new ones get 429 + `Retry-After` |
+| `MAX_QUEUE_WAIT_S` | 60 | a request not admitted by then ends with `finish_reason: "timeout"` (0 = off) |
+| `MAX_REQUEST_S` | 600 | same, for total time (0 = off) |
+| `MAX_STEP_FAILURES` | 5 | consecutive failed decode steps before the engine reports unhealthy |
+| `EXIT_ON_FATAL` | 0 | send ourselves SIGTERM when unhealthy, for a supervisor to restart |
+
+Failure behaviour: bad input is a 4xx before anything is queued. A step that
+raises ends the running requests with `finish_reason: "error"` and frees their
+slots; the loop carries on. A failed prefill fails only its own request. A client
+that disconnects is cancelled and its slot is free by the next step. `/health`
+returns 503 once the engine is unhealthy, and `/stats` reports counters only, so
+memory stays flat however long the server runs.
 
 ## Benchmark
 
@@ -68,3 +96,11 @@ three plots into `figures/out/`, running whatever benchmarks are missing first.
 
 Tests run in fp32 by default so token-ID comparisons are exact across kernel
 shapes; set `DTYPE=bf16` on a GPU to run them fast.
+
+Two tiers. Tests marked `weights` need the checkpoint. Everything else
+(`tests/test_fast_*.py`, most of `test_units.py`) runs on a 2-layer random-init
+Qwen3 and a byte-level tokenizer from `tests/tiny.py`. The exact gates hold for
+any weights, so the fast tier repeats them, and adds the failure paths: bad
+input, a raising step, disconnects (through a real uvicorn socket), overload
+and deadlines. CI (`.github/workflows/ci.yml`) runs lint and the fast tier on
+every push and the `weights` tier weekly or on demand.

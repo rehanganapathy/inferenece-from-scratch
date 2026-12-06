@@ -7,6 +7,8 @@ from engine.config import QWEN3_0_6B
 from engine.model import generate_cached, generate_naive
 from engine.sched import NaiveScheduler, Request, Scheduler
 
+pytestmark = pytest.mark.weights   # needs the Qwen3-0.6B checkpoint
+
 EOS = QWEN3_0_6B.eos_token_ids
 N = 64
 
@@ -30,7 +32,8 @@ def test_cached_matches_naive(model, cache, prompts):
     for ids in prompts[:3]:
         naive = generate_naive(model, ids, N, EOS)
         cached = generate_cached(model, cache, ids, N, EOS)
-        assert cached == naive, f"cache diverges at index {next(i for i, (a, b) in enumerate(zip(cached, naive)) if a != b)}"
+        first_diff = next((i for i, (a, b) in enumerate(zip(cached, naive)) if a != b), None)
+        assert cached == naive, f"cache diverges at index {first_diff}"
 
 
 def test_cache_slot_reuse_is_clean(model, cache, prompts):
@@ -57,6 +60,25 @@ def test_batched_matches_single(model, cache, prompts, mode):
     for i, r in enumerate(reqs):
         assert r.output_ids == oracle[i], f"request {i} diverges in {mode} mode"
         assert r.finish_reason in ("stop", "length")
+
+
+@pytest.mark.parametrize("budget", [1, 7, 64])
+def test_chunked_prefill_matches_single(model, cache, prompts, budget):
+    """Phase 2 B1 gate on the real checkpoint: chunked + batched prefill, with
+    admissions mid-flight, equals the single-request oracle for every chunk size."""
+    oracle = {i: generate_cached(model, cache, ids, 16, EOS) for i, ids in enumerate(prompts)}
+    sched = Scheduler(model, cache, max_batch_size=4, prefill_budget=budget)
+    reqs = []
+    for i, ids in enumerate(prompts):
+        reqs.append(sched.add(Request(prompt_ids=ids, max_new_tokens=16)))
+        if i % 2:
+            sched.step()
+    while sched.has_work():
+        sched.step()
+    assert max(s.prefill_tokens for s in sched.stats) <= budget
+    for i, r in enumerate(reqs):
+        assert r.output_ids == oracle[i], f"request {i} diverges with prefill_budget={budget}"
+    assert cache.num_free == cache.num_slots
 
 
 def test_slot_packing_preserves_outputs(model, cache, prompts):

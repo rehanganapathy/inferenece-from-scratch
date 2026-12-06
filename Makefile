@@ -8,7 +8,7 @@ NAIVE_C ?= 1,4,16,64
 RES     := bench/results
 FIG     := figures/out
 
-.PHONY: install test serve trace seqlen sweep sweep-naive sweep-static sweep-continuous figures hardware clean
+.PHONY: install test test-fast lint burst figures-phase2 serve trace seqlen sweep sweep-naive sweep-static sweep-continuous figures hardware clean
 
 install:
 	uv sync --group dev
@@ -16,8 +16,18 @@ install:
 test:
 	uv run pytest
 
+# No download, CPU, seconds: tiny random-init model + byte tokenizer.
+test-fast:
+	uv run pytest -m "not weights"
+
+lint:
+	uv run ruff check .
+	uv run mypy
+
+# HOST=0.0.0.0 to expose beyond this machine.
+HOST ?= 127.0.0.1
 serve:
-	uv run uvicorn engine.server:app --host 0.0.0.0 --port 8000
+	uv run uvicorn engine.server:app --host $(HOST) --port 8000
 
 trace: bench/traces/mixed.json
 bench/traces/mixed.json: bench/make_trace.py
@@ -46,6 +56,11 @@ sweep: sweep-naive sweep-static sweep-continuous
 bench-naive bench-static bench-continuous: bench-%: bench/traces/mixed.json
 	$(PY) -m bench.harness trace --mode $* --concurrency $(MAXC) $(if $(filter naive,$*),--num-requests $(NAIVE_N))
 
+# Phase 2, B1: running-stream token gaps while long prompts arrive.
+burst: $(RES)/burst.json
+$(RES)/burst.json:
+	$(PY) -m bench.harness burst
+
 # --- figures ---------------------------------------------------------------
 
 $(RES)/.sweep-stamp:
@@ -56,6 +71,9 @@ figures: seqlen $(RES)/.sweep-stamp
 	$(PY) -m figures.fig_naive_vs_seqlen
 	$(PY) -m figures.fig_batch_occupancy --concurrency $(MAXC)
 	$(PY) -m figures.fig_throughput_sweep
+
+figures-phase2: burst
+	$(PY) -m figures.fig_prefill_burst
 
 figures-only:
 	$(PY) -m figures.fig_naive_vs_seqlen

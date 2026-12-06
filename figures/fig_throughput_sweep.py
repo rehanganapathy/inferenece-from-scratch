@@ -9,7 +9,7 @@ import re
 import sys
 
 import matplotlib.pyplot as plt
-from matplotlib.ticker import ScalarFormatter, NullFormatter
+from matplotlib.ticker import NullFormatter, ScalarFormatter
 
 from figures.style import COLORS, LABELS, RESULTS, end_label, load, save, setup
 

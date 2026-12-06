@@ -9,11 +9,14 @@ import pytest
 
 from engine.model import generate_cached
 
+pytestmark = pytest.mark.weights   # needs the Qwen3-0.6B checkpoint
+
 
 @pytest.fixture(scope="module")
 def client(model_dir, dtype):
     os.environ.setdefault("MODEL_DIR", str(model_dir))
-    os.environ.setdefault("DTYPE", {"torch.float32": "fp32", "torch.bfloat16": "bf16", "torch.float16": "fp16"}[str(dtype)])
+    names = {"torch.float32": "fp32", "torch.bfloat16": "bf16", "torch.float16": "fp16"}
+    os.environ.setdefault("DTYPE", names[str(dtype)])
     os.environ["MAX_BATCH"] = "8"
     os.environ["MAX_LEN"] = "512"
     from engine import server

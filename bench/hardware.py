@@ -17,8 +17,8 @@ def sh(cmd: list[str]) -> str:
 
 
 def main() -> None:
-    import transformers
     import safetensors
+    import transformers
 
     lines = ["# Hardware", "", "Every number in `bench/results/` was produced on this configuration.", ""]
     lines += ["| | |", "|---|---|"]

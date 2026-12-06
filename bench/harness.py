@@ -132,19 +132,20 @@ def summarize(requests: list[dict], wall: float) -> dict:
     }
 
 
-def make_sched(model, mode: str, max_batch: int, max_len: int):
+def make_sched(model, mode: str, max_batch: int, max_len: int, prefill_budget: int | None = None):
     if mode == "naive":
         return NaiveScheduler(model)
     cache = KVPool(model.cfg, max_batch, max_len, model.device, model.dtype)
-    return Scheduler(model, cache, max_batch, mode=mode)
+    return Scheduler(model, cache, max_batch, mode=mode, prefill_budget=prefill_budget)
 
 
 # --- trace run -----------------------------------------------------------------
 
 
 def run_trace(model, tok, mode: str, concurrency: int, trace: list[dict], max_len: int,
-              warmup: int = 2, quiet: bool = False) -> tuple[list[dict], list[dict], float]:
-    sched = make_sched(model, mode, concurrency, max_len)
+              warmup: int = 2, quiet: bool = False,
+              prefill_budget: int | None = None) -> tuple[list[dict], list[dict], float]:
+    sched = make_sched(model, mode, concurrency, max_len, prefill_budget)
     reqs = [
         Request(prompt_ids=corpus_ids(tok, t["prompt_len"], t["text_offset"]),
                 max_new_tokens=t["max_new_tokens"], ignore_eos=True)
@@ -188,7 +189,8 @@ def run_trace(model, tok, mode: str, concurrency: int, trace: list[dict], max_le
     ]
     steps = [
         {"t": s.t - t0, "running": s.running, "waiting": s.waiting, "admitted": s.admitted,
-         "tokens": s.tokens, "max_slots": s.max_slots}
+         "tokens": s.tokens, "max_slots": s.max_slots,
+         "prefill_tokens": getattr(s, "prefill_tokens", 0)}
         for s in sched.stats
     ]
     return rows, steps, wall
@@ -200,11 +202,12 @@ def cmd_trace(args):
     if args.num_requests:
         trace = trace[: args.num_requests]
     print(f"[{args.mode}] concurrency={args.concurrency} requests={len(trace)} device={device} dtype={dtype}", file=sys.stderr)
-    rows, steps, wall = run_trace(model, tok, args.mode, args.concurrency, trace, args.max_len, quiet=args.quiet)
+    rows, steps, wall = run_trace(model, tok, args.mode, args.concurrency, trace, args.max_len, quiet=args.quiet,
+                                  prefill_budget=args.prefill_budget)
     summary = summarize(rows, wall)
     out = {
         "meta": meta(device, dtype, mode=args.mode, concurrency=args.concurrency, trace=str(args.trace),
-                     num_requests=len(trace), max_len=args.max_len),
+                     num_requests=len(trace), max_len=args.max_len, prefill_budget=args.prefill_budget),
         "summary": summary, "requests": rows, "steps": steps,
     }
     path = Path(args.out) if args.out else RESULTS / f"trace_{args.mode}_c{args.concurrency}.json"
@@ -222,10 +225,11 @@ def cmd_sweep(args):
     if args.num_requests:
         trace = trace[: args.num_requests]
     for c in args.concurrency:
-        rows, steps, wall = run_trace(model, tok, args.mode, c, trace, args.max_len, quiet=True)
+        rows, steps, wall = run_trace(model, tok, args.mode, c, trace, args.max_len, quiet=True,
+                                      prefill_budget=args.prefill_budget)
         summary = summarize(rows, wall)
         out = {"meta": meta(device, dtype, mode=args.mode, concurrency=c, trace=str(args.trace),
-                            num_requests=len(trace), max_len=args.max_len),
+                            num_requests=len(trace), max_len=args.max_len, prefill_budget=args.prefill_budget),
                "summary": summary, "requests": rows, "steps": steps}
         path = RESULTS / f"trace_{args.mode}_c{c}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -269,6 +273,69 @@ def cmd_seqlen(args):
 # --- CLI -------------------------------------------------------------------------
 
 
+# --- prefill burst (phase 2, B1) ----------------------------------------------
+
+
+def run_burst(model, tok, budget: int | None, streams: int, burst: int, burst_len: int,
+              stream_tokens: int, lead_steps: int) -> dict:
+    """`streams` requests decode steadily; after `lead_steps` steps, `burst` long
+    prompts arrive at once. Measures the gaps between consecutive tokens of the
+    running streams while the burst is prefilling, and the burst's TTFT."""
+    max_len = max(burst_len + 32, 64 + stream_tokens + 1)
+    sched = make_sched(model, "continuous", streams + burst, max_len, budget)
+    for w in range(2):   # warm the shapes this run will use
+        wq = make_sched(model, "continuous", 2, max_len, budget)
+        wq.add(Request(prompt_ids=corpus_ids(tok, min(burst_len, 256), w), max_new_tokens=4, ignore_eos=True))
+        wq.add(Request(prompt_ids=corpus_ids(tok, 64, w + 1), max_new_tokens=4, ignore_eos=True))
+        while wq.has_work():
+            wq.step()
+    sync(model.device)
+    bg = [sched.add(Request(prompt_ids=corpus_ids(tok, 64, i), max_new_tokens=stream_tokens, ignore_eos=True))
+          for i in range(streams)]
+    for _ in range(lead_steps):
+        sched.step()
+    t_burst = time.perf_counter()
+    br = [sched.add(Request(prompt_ids=corpus_ids(tok, burst_len, 100 + i), max_new_tokens=8, ignore_eos=True))
+          for i in range(burst)]
+    while any(not r.token_times for r in br):
+        sched.step()
+    t_end = time.perf_counter()
+    while sched.has_work():
+        sched.step()
+    sync(model.device)
+    # Any gap that overlaps the burst window: with whole-prompt prefill the whole
+    # burst is one step, so the gap that matters straddles t_burst.
+    gaps = [b - a for r in bg for a, b in zip(r.token_times, r.token_times[1:]) if b > t_burst and a < t_end]
+    before = [b - a for r in bg for a, b in zip(r.token_times, r.token_times[1:]) if b < t_burst]
+    ttft = [r.token_times[0] - t_burst for r in br]
+    return {
+        "prefill_budget": budget, "streams": streams, "burst": burst, "burst_len": burst_len,
+        "burst_window_s": t_end - t_burst,
+        "gap_s": pct(gaps) | {"max": float(max(gaps)) if gaps else float("nan"), "n": len(gaps)},
+        "gap_before_s": pct(before),
+        "burst_ttft_s": pct(ttft),
+        "timeline": [{"stream": i, "t": [t - t_burst for t in r.token_times]} for i, r in enumerate(bg)],
+    }
+
+
+def cmd_burst(args):
+    device, dtype, tok, model = load(args)
+    runs = []
+    for b in args.budgets:
+        budget = None if b == 0 else b
+        res = run_burst(model, tok, budget, args.streams, args.burst, args.burst_len, args.stream_tokens, args.lead_steps)
+        runs.append(res)
+        g, t = res["gap_s"], res["burst_ttft_s"]
+        name = "whole" if budget is None else str(budget)
+        print(f"budget={name:<6} stream gap p50 {g['p50'] * 1000:7.1f} ms  p99 {g['p99'] * 1000:7.1f} ms  "
+              f"max {g['max'] * 1000:7.1f} ms   burst TTFT p50 {t['p50'] * 1000:7.1f} ms  p99 {t['p99'] * 1000:7.1f} ms")
+    out = {"meta": meta(device, dtype, streams=args.streams, burst=args.burst, burst_len=args.burst_len), "runs": runs}
+    path = Path(args.out) if args.out else RESULTS / "burst.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out))
+    print(f"-> {path}")
+
+
 def int_list(s: str) -> list[int]:
     return [int(x) for x in s.split(",") if x]
 
@@ -283,6 +350,7 @@ def main(argv=None):
     t.add_argument("--concurrency", type=int, default=16)
     t.add_argument("--trace", default=str(TRACE)); t.add_argument("--num-requests", type=int)
     t.add_argument("--max-len", type=int, default=2048); t.add_argument("--out"); t.add_argument("--quiet", action="store_true")
+    t.add_argument("--prefill-budget", type=int, help="prompt tokens per step (default: whole prompts)")
     t.set_defaults(fn=cmd_trace)
 
     s = sub.add_parser("sweep", help="run a trace across concurrency levels")
@@ -290,7 +358,15 @@ def main(argv=None):
     s.add_argument("--concurrency", type=int_list, default=[1, 2, 4, 8, 16, 32, 64])
     s.add_argument("--trace", default=str(TRACE)); s.add_argument("--num-requests", type=int)
     s.add_argument("--max-len", type=int, default=2048)
+    s.add_argument("--prefill-budget", type=int, help="prompt tokens per step (default: whole prompts)")
     s.set_defaults(fn=cmd_sweep)
+
+    b = sub.add_parser("burst", help="token gaps of running streams while long prompts arrive (B1)")
+    b.add_argument("--budgets", type=int_list, default=[0, 512, 256, 128], help="0 = whole-prompt prefill")
+    b.add_argument("--streams", type=int, default=8); b.add_argument("--burst", type=int, default=8)
+    b.add_argument("--burst-len", type=int, default=1024); b.add_argument("--stream-tokens", type=int, default=200)
+    b.add_argument("--lead-steps", type=int, default=10); b.add_argument("--out")
+    b.set_defaults(fn=cmd_burst)
 
     q = sub.add_parser("seqlen", help="tokens/sec vs sequence length, single request")
     q.add_argument("--mode", choices=["naive", "cached"], required=True)

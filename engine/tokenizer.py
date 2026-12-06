@@ -30,10 +30,15 @@ class IncrementalDetokenizer:
         self.read_offset = 0
         self.text = ""
 
+    def _decode(self, ids: list[int]) -> str:
+        text = self.tok.decode(ids, skip_special_tokens=True)
+        assert isinstance(text, str)
+        return text
+
     def push(self, token_id: int) -> str:
         self.ids.append(token_id)
-        prefix = self.tok.decode(self.ids[self.prefix_offset:self.read_offset], skip_special_tokens=True)
-        full = self.tok.decode(self.ids[self.prefix_offset:], skip_special_tokens=True)
+        prefix = self._decode(self.ids[self.prefix_offset:self.read_offset])
+        full = self._decode(self.ids[self.prefix_offset:])
         if len(full) > len(prefix) and not full.endswith("�"):
             delta = full[len(prefix):]
             self.prefix_offset = self.read_offset
@@ -44,8 +49,8 @@ class IncrementalDetokenizer:
 
     def flush(self) -> str:
         """Emit whatever is still pending (e.g. a trailing partial character)."""
-        full = self.tok.decode(self.ids[self.prefix_offset:], skip_special_tokens=True)
-        prefix = self.tok.decode(self.ids[self.prefix_offset:self.read_offset], skip_special_tokens=True)
+        full = self._decode(self.ids[self.prefix_offset:])
+        prefix = self._decode(self.ids[self.prefix_offset:self.read_offset])
         delta = full[len(prefix):]
         self.prefix_offset = self.read_offset = len(self.ids)
         self.text += delta

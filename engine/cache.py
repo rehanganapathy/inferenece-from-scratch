@@ -67,6 +67,15 @@ class KVPool:
         self._free.remove(dst)
         self._free.add(src)
 
+    def swap(self, a: int, len_a: int, b: int, len_b: int) -> None:
+        """Exchange the contents of two held slots (first len_a / len_b positions)."""
+        ka = self.k[:, a, :, :len_a].clone()
+        va = self.v[:, a, :, :len_a].clone()
+        self.k[:, a, :, :len_b] = self.k[:, b, :, :len_b]
+        self.v[:, a, :, :len_b] = self.v[:, b, :, :len_b]
+        self.k[:, b, :, :len_a] = ka
+        self.v[:, b, :, :len_a] = va
+
     def nbytes(self) -> int:
         return self.k.numel() * self.k.element_size() * 2
 
