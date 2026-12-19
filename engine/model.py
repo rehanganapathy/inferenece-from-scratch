@@ -1,19 +1,16 @@
 """Qwen3 decoder: RMSNorm, RoPE, GQA attention with q/k norm, SwiGLU MLP.
 
-`forward` serves three call patterns with one code path:
+`forward` runs on a flattened 1D ragged batch of `N` tokens with zero padding:
 
-  naive   : input_ids [1, T], no cache. Recomputes the whole prefix every token.
-  prefill : input_ids [1, T], cache + slot. Writes K/V for positions 0..T-1.
-  decode  : input_ids [B, 1], cache + slots. Appends one position per sequence.
+  naive  : input_ids [T] (or [1, T]), no cache. Recomputes the full prefix.
+  paged  : input_ids [N], positions [N], PagedKVCache + AttentionMetadata.
+           Decode tokens (q_len == 1) and chunked/whole prefill tokens are
+           packed into one [N, hidden] tensor so every projection, norm, RoPE,
+           and MLP executes once per step.
 
-It returns logits for the final position of every row, [B, vocab], or for
-`logits_at[b]` in row b when rows are padded (batched prefill chunks).
-
-A chunk may start at any position: K/V for earlier positions are already in the
-slot, and the cache mask (key j visible to query i iff j <= positions[b, i]) is
-causal within the chunk and over the history. Padding positions past a row's
-real tokens write junk K/V beyond its length, which the next chunk or decode
-overwrites before anything reads it.
+`logits_indices` selects which token positions in `[0..N-1]` project through
+`norm` and `lm_head`. Intermediate prefill chunks that do not emit a token are
+never passed through `lm_head`.
 
 Module names match the HF checkpoint (minus the `model.` prefix) so the state
 dict loads without a rename table.
@@ -25,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .cache import KVPool
+from .cache import AttentionMetadata, PagedKVCache
 from .config import ModelConfig
 
 
@@ -60,7 +57,7 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("sin", emb.sin(), persistent=False)
 
     def forward(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        # positions [B, T] -> [B, 1, T, hd] to broadcast over heads
+        # positions [N] -> [N, 1, hd] to broadcast over heads
         return self.cos[positions].to(dtype)[:, None], self.sin[positions].to(dtype)[:, None]
 
 
@@ -88,42 +85,37 @@ class Attention(nn.Module):
 
     def forward(
         self,
-        x: torch.Tensor,           # [B, T, hidden]
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        positions: torch.Tensor,   # [B, T]
-        cache: KVPool | None,
-        slots: torch.Tensor | slice | None,
-        kv_len: int,
+        x: torch.Tensor,                    # [N, hidden]
+        cos: torch.Tensor,                  # [N, 1, head_dim]
+        sin: torch.Tensor,                  # [N, 1, head_dim]
+        cache: PagedKVCache | None,
+        meta: AttentionMetadata | None,
     ) -> torch.Tensor:
         cfg = self.cfg
-        B, T, _ = x.shape
+        N = x.shape[0]
         # Project, split heads, per-head RMSNorm (Qwen3 specific), then RoPE.
-        q = self.q_norm(self.q_proj(x).view(B, T, cfg.num_heads, cfg.head_dim)).transpose(1, 2)
-        k = self.k_norm(self.k_proj(x).view(B, T, cfg.num_kv_heads, cfg.head_dim)).transpose(1, 2)
-        v = self.v_proj(x).view(B, T, cfg.num_kv_heads, cfg.head_dim).transpose(1, 2)
+        q = self.q_norm(self.q_proj(x).view(N, cfg.num_heads, cfg.head_dim))
+        k = self.k_norm(self.k_proj(x).view(N, cfg.num_kv_heads, cfg.head_dim))
+        v = self.v_proj(x).view(N, cfg.num_kv_heads, cfg.head_dim)
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
         if cache is None:
-            # Naive path: attend over exactly the tokens in this call.
-            keys, values, mask, causal = k, v, None, T > 1
+            # Naive path: single sequence of length N, causal over itself.
+            out = F.scaled_dot_product_attention(
+                q.transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+                is_causal=N > 1,
+                scale=self.scale,
+                enable_gqa=True,
+            ).squeeze(0).transpose(0, 1)
         else:
-            assert slots is not None, "a cached forward needs slots"
-            cache.write(self.layer_idx, slots, positions, k, v)
-            keys, values, mask = cache.read(self.layer_idx, slots, positions, kv_len)
-            causal = False
-            if T == kv_len:
-                # Prefill from position 0: the mask is plain causal, and passing
-                # is_causal instead keeps the fused kernels eligible.
-                mask, causal = None, T > 1
+            assert meta is not None, "a cached forward needs AttentionMetadata"
+            cache.write(self.layer_idx, meta.slot_mapping, k, v)
+            out = cache.attention(self.layer_idx, q, meta, self.scale)
 
-        # GQA: every KV head serves `group_size` query heads. enable_gqa does the
-        # broadcast inside the kernel rather than materializing repeated K/V.
-        out = F.scaled_dot_product_attention(
-            q, keys, values, attn_mask=mask, is_causal=causal, scale=self.scale, enable_gqa=True
-        )
-        return self.o_proj(out.transpose(1, 2).reshape(B, T, cfg.q_dim))
+        return self.o_proj(out.reshape(N, cfg.q_dim))
 
 
 class MLP(nn.Module):
@@ -145,8 +137,15 @@ class DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 
-    def forward(self, x, cos, sin, positions, cache, slots, kv_len):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, positions, cache, slots, kv_len)
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache: PagedKVCache | None,
+        meta: AttentionMetadata | None,
+    ) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache, meta)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -206,27 +205,28 @@ class Qwen3(nn.Module):
     @torch.no_grad()
     def forward(
         self,
-        input_ids: torch.Tensor,           # [B, T]
-        positions: torch.Tensor,           # [B, T]
-        cache: KVPool | None = None,
-        slots: torch.Tensor | slice | None = None,
-        logits_at: torch.Tensor | None = None,  # [B] index into T; default T - 1
-        kv_len: int | None = None,              # max(positions) + 1; pass it to skip a device sync
+        input_ids: torch.Tensor,                    # [N] (or [1, T] for naive single-sequence calls)
+        positions: torch.Tensor,                    # [N] (or [1, T])
+        cache: PagedKVCache | None = None,
+        meta: AttentionMetadata | None = None,
+        logits_indices: torch.Tensor | None = None,  # [M] indices into [N]; None => last token [-1:]
     ) -> torch.Tensor:
-        """Logits for one position of each row: [B, vocab]."""
-        if cache is None:
-            kv_len = 0
-        elif kv_len is None:
-            kv_len = int(positions.max().item()) + 1
+        """Logits [M, vocab] for selected positions (or [1, vocab] for the final token)."""
+        if input_ids.ndim == 2:
+            assert input_ids.shape[0] == 1 and cache is None, "2D input is only supported for naive [1, T]"
+            input_ids = input_ids[0]
+            positions = positions[0]
         x = self.embed_tokens(input_ids)
         cos, sin = self.rotary(positions, x.dtype)
         for layer in self.layers:
-            x = layer(x, cos, sin, positions, cache, slots, kv_len)
-        if logits_at is None:
-            x = x[:, -1:]
+            x = layer(x, cos, sin, cache, meta)
+        if logits_indices is None:
+            x = x[-1:]
+        elif logits_indices.numel() == 0:
+            return torch.empty((0, self.cfg.vocab_size), device=x.device, dtype=x.dtype)
         else:
-            x = x[torch.arange(x.shape[0], device=x.device), logits_at][:, None]
-        return self.lm_head(self.norm(x))[:, 0]
+            x = x[logits_indices]
+        return self.lm_head(self.norm(x))
 
     def param_bytes(self) -> int:
         seen = set()
@@ -248,8 +248,8 @@ def generate_naive(model: Qwen3, prompt_ids: list[int], max_new_tokens: int,
     ids = list(prompt_ids)
     out: list[int] = []
     for _ in range(max_new_tokens):
-        x = torch.tensor([ids], device=model.device)
-        pos = torch.arange(len(ids), device=model.device)[None]
+        x = torch.tensor(ids, dtype=torch.long, device=model.device)
+        pos = torch.arange(len(ids), dtype=torch.long, device=model.device)
         tok = int(model(x, pos).argmax(-1).item())
         ids.append(tok)
         out.append(tok)
@@ -261,27 +261,34 @@ def generate_naive(model: Qwen3, prompt_ids: list[int], max_new_tokens: int,
 
 
 @torch.no_grad()
-def generate_cached(model: Qwen3, cache: KVPool, prompt_ids: list[int], max_new_tokens: int,
+def generate_cached(model: Qwen3, cache: PagedKVCache, prompt_ids: list[int], max_new_tokens: int,
                     eos_ids: tuple[int, ...] = (), on_token=None) -> list[int]:
-    """Prefill once, then one position per step. Batch size 1."""
-    slot = cache.alloc()
-    slots = slice(slot, slot + 1)
+    """Prefill once into paged blocks, then decode one position per step. Batch size 1."""
+    blocks = cache.alloc_blocks(cache.blocks_for(len(prompt_ids)))
     try:
-        x = torch.tensor([prompt_ids], device=model.device)
-        pos = torch.arange(len(prompt_ids), device=model.device)[None]
-        tok = int(model(x, pos, cache, slots).argmax(-1).item())
+        x = torch.tensor(prompt_ids, dtype=torch.long, device=model.device)
+        pos = torch.arange(len(prompt_ids), dtype=torch.long, device=model.device)
+        if len(prompt_ids) == 1:
+            meta = cache.build_metadata([(blocks, 0)], [])
+        else:
+            meta = cache.build_metadata([], [(blocks, 0, len(prompt_ids))])
+        tok = int(model(x, pos, cache, meta).argmax(-1).item())
         out = [tok]
         if on_token:
             on_token(tok)
         n = len(prompt_ids)
         while len(out) < max_new_tokens and tok not in eos_ids:
-            x = torch.tensor([[tok]], device=model.device)
-            pos = torch.tensor([[n]], device=model.device)
-            tok = int(model(x, pos, cache, slots).argmax(-1).item())
+            needed = cache.blocks_for(n + 1) - len(blocks)
+            if needed > 0:
+                blocks.extend(cache.alloc_blocks(needed))
+            x = torch.tensor([tok], dtype=torch.long, device=model.device)
+            pos = torch.tensor([n], dtype=torch.long, device=model.device)
+            meta = cache.build_metadata([(blocks, n)], [])
+            tok = int(model(x, pos, cache, meta).argmax(-1).item())
             out.append(tok)
             n += 1
             if on_token:
                 on_token(tok)
         return out
     finally:
-        cache.release(slot)
+        cache.free_blocks(blocks)

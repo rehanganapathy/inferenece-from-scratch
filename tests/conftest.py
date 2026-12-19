@@ -3,7 +3,7 @@ import os
 import pytest
 import torch
 
-from engine.cache import KVPool
+from engine.cache import PagedKVCache
 from engine.config import QWEN3_0_6B, pick_device, pick_dtype
 from engine.model import Qwen3
 from engine.tokenizer import load_tokenizer
@@ -40,7 +40,7 @@ def model(model_dir, device, dtype):
 
 @pytest.fixture
 def cache(model):
-    return KVPool(QWEN3_0_6B, num_slots=8, max_len=512, device=model.device, dtype=model.dtype)
+    return PagedKVCache.for_slots(QWEN3_0_6B, num_slots=8, max_len=512, device=model.device, dtype=model.dtype)
 
 
 @pytest.fixture(scope="session")

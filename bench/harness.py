@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from engine.cache import KVPool
+from engine.cache import PagedKVCache
 from engine.config import QWEN3_0_6B, pick_device, pick_dtype
 from engine.model import Qwen3, generate_cached, generate_naive
 from engine.sched import NaiveScheduler, Request, Scheduler
@@ -135,8 +135,8 @@ def summarize(requests: list[dict], wall: float) -> dict:
 def make_sched(model, mode: str, max_batch: int, max_len: int, prefill_budget: int | None = None):
     if mode == "naive":
         return NaiveScheduler(model)
-    cache = KVPool(model.cfg, max_batch, max_len, model.device, model.dtype)
-    return Scheduler(model, cache, max_batch, mode=mode, prefill_budget=prefill_budget)
+    cache = PagedKVCache.for_slots(model.cfg, max_batch, max_len, model.device, model.dtype)
+    return Scheduler(model, cache, max_batch, mode=mode, prefill_budget=prefill_budget, max_len=max_len)
 
 
 # --- trace run -----------------------------------------------------------------
@@ -245,7 +245,7 @@ def cmd_sweep(args):
 def cmd_seqlen(args):
     """Decode tokens/sec as a function of prompt length, single request."""
     device, dtype, tok, model = load(args)
-    cache = None if args.mode == "naive" else KVPool(model.cfg, 1, max(args.lengths) + args.new_tokens + 1, device, dtype)
+    cache = None if args.mode == "naive" else PagedKVCache.for_slots(model.cfg, 1, max(args.lengths) + args.new_tokens + 1, device, dtype)
     results = []
     for L in args.lengths:
         ids = corpus_ids(tok, L, 0)

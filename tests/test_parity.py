@@ -56,7 +56,7 @@ def test_batched_matches_single(model, cache, prompts, mode):
         max_running = max(max_running, st.running)
     assert max_running > 1, "batching never happened"
     assert len(sched.finished) == len(prompts)
-    assert cache.num_free == cache.num_slots
+    assert cache.num_free == cache.num_blocks
     for i, r in enumerate(reqs):
         assert r.output_ids == oracle[i], f"request {i} diverges in {mode} mode"
         assert r.finish_reason in ("stop", "length")
@@ -78,27 +78,25 @@ def test_chunked_prefill_matches_single(model, cache, prompts, budget):
     assert max(s.prefill_tokens for s in sched.stats) <= budget
     for i, r in enumerate(reqs):
         assert r.output_ids == oracle[i], f"request {i} diverges with prefill_budget={budget}"
-    assert cache.num_free == cache.num_slots
+    assert cache.num_free == cache.num_blocks
 
 
-def test_slot_packing_preserves_outputs(model, cache, prompts):
-    """Staggered lengths force survivors to be moved down into freed slots mid-flight."""
-    lens = [5, 20, 9, 16, 3, 12]
-    oracle = [generate_cached(model, cache, ids, n, ()) for ids, n in zip(prompts, lens)]
-    sched = Scheduler(model, cache, max_batch_size=4)
-    moves = []
-    orig_move = cache.move
-    cache.move = lambda *a: (moves.append(a), orig_move(*a))
-    try:
-        reqs = [sched.add(Request(prompt_ids=ids, max_new_tokens=n, ignore_eos=True))
-                for ids, n in zip(prompts, lens)]
-        while sched.has_work():
-            sched.step()
-    finally:
-        del cache.move
-    assert moves, "no slot was relocated; the test is not exercising packing"
+def test_paged_preemption_preserves_outputs(model, prompts):
+    """Tight block pool forces LIFO preemption + recomputation; outputs stay exact."""
+    from engine.cache import PagedKVCache
+
+    lens = [12, 16, 10, 14]
+    small = PagedKVCache(
+        QWEN3_0_6B, num_blocks=10, block_size=16, device=model.device, dtype=model.dtype, max_seq_len=512
+    )
+    oracle = [generate_cached(model, small, ids, n, ()) for ids, n in zip(prompts[:4], lens)]
+    sched = Scheduler(model, small, max_batch_size=4, prefill_budget=32)
+    reqs = [sched.add(Request(prompt_ids=ids, max_new_tokens=n, ignore_eos=True))
+            for ids, n in zip(prompts[:4], lens)]
+    while sched.has_work():
+        sched.step()
     assert [r.output_ids for r in reqs] == oracle
-    assert cache.num_free == cache.num_slots
+    assert small.num_free == small.num_blocks
 
 
 def test_static_mode_waits_for_batch_to_drain(model, cache, prompts):

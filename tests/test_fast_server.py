@@ -88,7 +88,7 @@ def test_bad_input_is_4xx_and_server_keeps_serving():
         assert codes[0] == 400   # empty prompt reaches our check, not pydantic's
         r = loop.run_until_complete(gen(c, max_tokens=6))
         assert r.status_code == 200 and events(r.text)[-1]["finish_reason"] == "length"
-        assert eng.cache.num_free == eng.cache.num_slots
+        assert eng.cache.num_free == eng.cache.num_blocks
 
 
 def test_nan_temperature_rejected():
@@ -103,16 +103,16 @@ def test_nan_temperature_rejected():
 
 def test_step_failure_ends_streams_with_error_then_recovers():
     with serve() as (loop, c, eng):
-        orig = eng.sched._decode
+        orig = eng.sched._forward
         calls = {"n": 0}
 
-        def boom_once(batch):
+        def boom_once(*args):
             calls["n"] += 1
             if calls["n"] == 1:
-                raise RuntimeError("injected decode failure")
-            return orig(batch)
+                raise RuntimeError("injected forward failure")
+            return orig(*args)
 
-        eng.sched._decode = boom_once
+        eng.sched._forward = boom_once
 
         async def go():
             return await asyncio.gather(gen(c, max_tokens=20), gen(c, prompt="other", max_tokens=20))
@@ -122,7 +122,7 @@ def test_step_failure_ends_streams_with_error_then_recovers():
         # arrived after it runs normally.
         assert any(d["finish_reason"] == "error" and "injected" in d["error"] for d in dones)
         assert all(d["finish_reason"] in ("error", "length") for d in dones)
-        assert eng.cache.num_free == eng.cache.num_slots
+        assert eng.cache.num_free == eng.cache.num_blocks
         r = loop.run_until_complete(gen(c, max_tokens=6))
         assert events(r.text)[-1]["finish_reason"] == "length"
         assert loop.run_until_complete(c.get("/health")).status_code == 200
@@ -130,10 +130,10 @@ def test_step_failure_ends_streams_with_error_then_recovers():
 
 def test_repeated_step_failures_mark_unhealthy():
     with serve(max_step_failures=2) as (loop, c, eng):
-        def boom(batch):
+        def boom(*args):
             raise RuntimeError("device lost")
 
-        eng.sched._decode = boom
+        eng.sched._forward = boom
         for _ in range(2):
             r = loop.run_until_complete(gen(c, max_tokens=5))
             assert events(r.text)[-1]["finish_reason"] == "error"
@@ -145,10 +145,10 @@ def test_repeated_step_failures_mark_unhealthy():
 
 def test_chat_non_stream_error_is_500():
     with serve() as (loop, c, eng):
-        def boom(batch):
+        def boom(*args):
             raise RuntimeError("bad step")
 
-        eng.sched._decode = boom
+        eng.sched._forward = boom
         r = loop.run_until_complete(c.post("/v1/chat/completions", json={
             "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}))
         assert r.status_code == 500 and "bad step" in r.json()["error"]["message"]
@@ -177,10 +177,10 @@ def test_client_disconnect_frees_slot():
                     got += 1
                 if got >= 3:
                     break
-            assert eng.cache.num_free == eng.cache.num_slots - 1
+            assert eng.cache.num_free < eng.cache.num_blocks
         # Connection closed with ~8000 tokens to go.
         assert wait_until(lambda: eng.sched.finish_counts["cancelled"] == 1, 5), dict(eng.sched.finish_counts)
-        assert eng.cache.num_free == eng.cache.num_slots
+        assert eng.cache.num_free == eng.cache.num_blocks
         assert eng.sched.n_tokens < 8000
     finally:
         srv.should_exit = True
@@ -204,7 +204,7 @@ def test_stream_text_close_cancels_request():
 
         req = loop.run_until_complete(go())
         assert req.finish_reason == "cancelled" and len(req.output_ids) < 500
-        assert eng.cache.num_free == eng.cache.num_slots
+        assert eng.cache.num_free == eng.cache.num_blocks
 
 
 # --- A4 / A5 -----------------------------------------------------------------
@@ -212,8 +212,8 @@ def test_stream_text_close_cancels_request():
 
 def test_overload_sheds_with_429_and_admitted_requests_finish():
     with serve(max_batch=1, max_queue=2) as (loop, c, eng):
-        orig = eng.sched._decode
-        eng.sched._decode = lambda b: (time.sleep(0.002), orig(b))[1]
+        orig = eng.sched._forward
+        eng.sched._forward = lambda *a: (time.sleep(0.002), orig(*a))[1]
 
         async def go():
             return await asyncio.gather(*(gen(c, max_tokens=50) for _ in range(8)))
@@ -232,8 +232,8 @@ def test_overload_sheds_with_429_and_admitted_requests_finish():
 
 def test_queue_wait_timeout_reported_in_stream():
     with serve(max_batch=1, max_queue_wait_s=0.05) as (loop, c, eng):
-        orig = eng.sched._decode
-        eng.sched._decode = lambda b: (time.sleep(0.002), orig(b))[1]
+        orig = eng.sched._forward
+        eng.sched._forward = lambda *a: (time.sleep(0.002), orig(*a))[1]
 
         async def go():
             first = asyncio.create_task(gen(c, max_tokens=200))

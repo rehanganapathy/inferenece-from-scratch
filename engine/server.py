@@ -43,7 +43,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .cache import KVPool
+from .cache import PagedKVCache
 from .config import QWEN3_0_6B, ModelConfig, pick_device, pick_dtype
 from .model import Qwen3
 from .sampling import SamplingParams
@@ -71,8 +71,10 @@ class Settings:
     model_dir: str | None = None
     device: str | None = None                 # cuda / mps / cpu; auto when None
     dtype: str | None = None                  # bf16 / fp16 / fp32; per-device default when None
-    max_batch: int = 32                       # KV slots and maximum running set
-    max_len: int = 2048                       # positions per slot: prompt + max_tokens
+    max_batch: int = 32                       # maximum concurrent active sequences
+    max_len: int = 2048                       # maximum sequence length: prompt + max_tokens
+    block_size: int = 16                      # KV tokens per paged block
+    num_blocks: int | None = None             # total KV blocks; None => max_batch * ceil(max_len / block_size)
     prefill_budget: int | None = 512          # prompt tokens per step; None = whole prompts
     max_queue: int = 256                      # waiting requests before 429
     max_queue_wait_s: float | None = 60.0     # give up if not admitted within this
@@ -83,12 +85,15 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         d = cls()
+        nb = _env("NUM_BLOCKS", None)
         return cls(
             model_dir=_env("MODEL_DIR", None),
             device=_env("DEVICE", None),
             dtype=_env("DTYPE", None),
             max_batch=int(_env("MAX_BATCH", str(d.max_batch))),  # type: ignore[arg-type]
             max_len=int(_env("MAX_LEN", str(d.max_len))),  # type: ignore[arg-type]
+            block_size=int(_env("BLOCK_SIZE", str(d.block_size))),  # type: ignore[arg-type]
+            num_blocks=int(nb) if nb is not None else None,
             prefill_budget=int(v) if (v := _env("PREFILL_BUDGET", str(d.prefill_budget))) not in (None, "0") else None,
             max_queue=int(_env("MAX_QUEUE", str(d.max_queue))),  # type: ignore[arg-type]
             max_queue_wait_s=_opt_float(_env("MAX_QUEUE_WAIT_S", str(d.max_queue_wait_s))),
@@ -118,16 +123,22 @@ class Engine:
     cfg: ModelConfig
     model: Qwen3
     tokenizer: Any
-    cache: KVPool = field(init=False)
+    cache: PagedKVCache = field(init=False)
     sched: Scheduler = field(init=False)
 
     def __post_init__(self) -> None:
         s = self.settings
         self.device, self.dtype = self.model.device, self.model.dtype
         self.max_batch, self.max_len = s.max_batch, s.max_len
-        self.cache = KVPool(self.cfg, s.max_batch, s.max_len, self.device, self.dtype)
+        if s.num_blocks is not None:
+            self.cache = PagedKVCache(self.cfg, s.num_blocks, s.block_size, self.device, self.dtype,
+                                      max_seq_len=s.max_len)
+        else:
+            self.cache = PagedKVCache.for_slots(self.cfg, s.max_batch, s.max_len, self.device, self.dtype,
+                                                block_size=s.block_size)
         self.sched = Scheduler(self.model, self.cache, s.max_batch, eos_ids=self.cfg.eos_token_ids,
-                               keep_history=False, max_waiting=s.max_queue, prefill_budget=s.prefill_budget)
+                               keep_history=False, max_waiting=s.max_queue, prefill_budget=s.prefill_budget,
+                               max_len=s.max_len)
         self.wake = asyncio.Event()
         self.step_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="step")
         self.tok_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tok")
@@ -159,9 +170,7 @@ class Engine:
                 continue
             try:
                 st = await loop.run_in_executor(self.step_pool, self.sched.step)
-                if st.running:
-                    # Only a successful decode pass proves recovery: a step that
-                    # just prefilled admissions would mask a decode that always fails.
+                if st.running or st.prefill_tokens:
                     self.step_failures = 0
             except Exception as e:
                 self.step_failures += 1
@@ -455,11 +464,17 @@ async def stats():
         "device": str(eng.device), "dtype": str(eng.dtype),
         "max_batch": eng.max_batch, "max_len": eng.max_len, "max_queue": eng.settings.max_queue,
         "kv_pool_gb": round(eng.cache.nbytes() / 1e9, 3),
+        "block_size": eng.cache.block_size,
+        "num_blocks": eng.cache.num_blocks,
+        "free_blocks": eng.cache.num_free,
+        "kv_utilization": round(eng.cache.num_used / max(eng.cache.num_blocks, 1), 4),
+        "preemptions": s.n_preemptions,
         "prefill_budget": eng.settings.prefill_budget,
         "running": len(s.running), "prefilling": len(s.prefilling), "waiting": len(s.waiting),
         "finished": s.n_finished,
         "finish_reasons": dict(s.finish_counts),
-        "tokens": s.n_tokens, "free_slots": eng.cache.num_free,
+        "tokens": s.n_tokens,
+        "free_slots": eng.max_batch - len(s.running) - len(s.prefilling),
         "steps": eng.steps, "steps_per_sec": round(eng.steps / max(elapsed, 1e-9), 2),
         "healthy": eng.healthy, "uptime_s": round(elapsed, 1),
     }

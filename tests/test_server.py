@@ -77,7 +77,7 @@ def test_concurrent_streams_are_all_correct(client, tokenizer, prompts):
     # Identical prompts must give identical output regardless of batch-mates.
     for i in range(4):
         assert outs[i] == outs[i + 4] == outs[i + 8]
-    assert eng.cache.num_free == eng.cache.num_slots
+    assert eng.cache.num_free == eng.cache.num_blocks
 
 
 def test_chat_completions_non_stream(client):
